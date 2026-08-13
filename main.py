@@ -33,6 +33,39 @@ class Actions(Enum):
     LEFT_JUMP = 11
     RIGHT_JUMP = 12
 
+# ============================================================
+# 狀態對照表（單一來源）:
+#   每列 = (名稱, 讀取函式, low, high)
+#   - 讀取函式: 資料「從哪個 RAM 位址 / game_wrapper 屬性」來
+#   - low/high: 讀回來的數值「範圍」(來源: 官方 wrapper 原始碼、
+#     編碼格式、遊戲規則, 最後用 probe_obs.py 實測驗證)
+#   Box 與 get_obs() 都由這張表自動產生, 保證永遠對齊。
+# ============================================================
+FEATURES = [
+    # low/high 定案依據: probe_obs.py 實測 5 萬步 min/max + 安全餘量
+    ("live",               lambda m: m.mario.lives_left,      0,     10),  # 實測 0~10 (reset 固定設 10)
+    ("coins",              lambda m: m.mario.coins,           0,     99),  # 理論 2 位數上限
+    ("progress",           lambda m: m.mario.level_progress,  0,   2601),  # 社群實測過關值
+    ("score",              lambda m: m.mario.score,           0, 999999),  # 6 位數顯示上限
+    ("time",               lambda m: m.mario.time_left,       0,    400),  # 開場 400, 0 即死亡
+    ("world",              lambda m: m.mario.world[0],        1,      4),  # 遊戲 4 大關
+    ("stage",              lambda m: m.mario.world[1],        1,      3),  # 每關 3 小關
+    ("mario_x",            lambda m: m.pyboy.memory[0xC202],  0,    160),  # 實測 46~82, 加餘量
+    ("mario_y",            lambda m: m.pyboy.memory[0xC201],  0,    200),  # 實測 37~185, 加餘量
+    ("power_status",       lambda m: m.power_status(),       -1,      2),  # -1=未知, 0~2 自訂編碼
+    ("enemy_status",       lambda m: m.ENEMY_STATUS(),       -1,      9),  # -1=未知, 0~9 自訂編碼
+    ("player_status",      lambda m: m.player_status(),      -1,      2),  # 實測都是 -1 (目前無變化)
+    ("superball_status",   lambda m: m.superball_status(),   -1,      1),
+    ("is_died",            lambda m: float(m.is_died()),      0,      1),  # bool
+    ("stage_over",         lambda m: float(m.stage_over()),   0,      1),  # bool
+    ("ground_flag",        lambda m: m.ground_flag(),         0,      1),
+    ("power_status_timer", lambda m: m.power_status_timer(), -1,      2),  # 實測會出現 -1!
+]
+
+# Box 的 low/high 由對照表自動產生
+OBS_LOW = np.array([f[2] for f in FEATURES], dtype=np.float32)
+OBS_HIGH = np.array([f[3] for f in FEATURES], dtype=np.float32)
+
 # 強制使用 GPU（如可用）
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(device)
@@ -43,27 +76,12 @@ class MarioEnv(gym.Env):
         self.pyboy = pyboy
         self.mario = self.pyboy.game_wrapper
         
-        # Observation space: flattened 17 elements
-        # game_state (5): lives, score, time, progress, coins
-        # mario_state (5): x_pos, y_pos, power_state, jump_routine, pose
-        # enemy (5): enemy statuses (booleans)
-        # additional (2): ground_flag, power_status_timer
-        low = np.array([
-            0, 0, 0, 0, 0,      # game_state
-            0, 0, 0, 0, 0,        # mario_state
-            0, 0, 0, 0, 0,        # enemy
-            64, 0                   # additional
-        ], dtype=np.float32)
-        
-        high = np.array([
-            99, 999999, 400, 2601, 99,  # game_state
-            81, 134, 4, 2, 5,           # mario_state
-            1, 1, 1, 1, 1,               # enemy
-            144, 2                         # additional
-        ], dtype=np.float32)
-        
+        # 觀察空間: 由模組層級的 FEATURES 對照表自動產生
+        # low/high = 各維度的數值範圍, 順序與 get_obs() 完全一致
         self.action_space = Discrete(len(Actions))
-        self.observation_space = spaces.Box(low, high, shape=(17,), dtype=np.float32)
+        self.observation_space = spaces.Box(
+            OBS_LOW, OBS_HIGH, shape=(len(FEATURES),), dtype=np.float32
+        )
         
         self.mario.start_game()
         self.mario.set_lives_left(10)
@@ -226,9 +244,8 @@ class MarioEnv(gym.Env):
         
             
     def ground_flag(self):
-        ground_flag = [0x00, 0x01]
-        if self.pyboy.memory[0xC20A] in ground_flag:
-            return ground_flag.index(self.pyboy.memory[0xC20A])
+        # 0x01 → 1 (著地), 其餘(含未知值) → 0, 避免回傳 None 讓 np.array 壞掉
+        return 1 if self.pyboy.memory[0xC20A] == 0x01 else 0
     
     def calculate_reward(self):
         reward = 0.0
@@ -308,24 +325,13 @@ class MarioEnv(gym.Env):
         return state, info
     
     def get_obs(self):
-        return np.array([self.live(), 
-                        self.coins(),
-                        self.progress(),
-                        self.score(),
-                        self.time(),
-                        self.world(),
-                        self.stage(),
-                        self.mario_x(),
-                        self.mario_y(),
-                        self.power_status(),
-                        self.ENEMY_STATUS(),
-                        self.player_status(),
-                        self.superball_status(),
-                        self.is_died(),
-                        self.stage_over(),
-                        self.ground_flag(),
-                        self.power_status_timer()
-                         ], dtype=np.float32)  # shape (17,)
+        # 依 FEATURES 表順序逐項讀值 → 原始 state (未正規化)
+        # 每列格式: (名稱, 讀取函式, low, high), 取第 2 個欄位當讀取函式
+        return np.array([fn(self) for _, fn, _, _ in FEATURES], dtype=np.float32)
+
+    def normalize(self, obs):
+        # (obs - low) / (high - low) → [0, 1], clip 兜底防止跑出範圍
+        return np.clip((obs - OBS_LOW) / (OBS_HIGH - OBS_LOW), 0.0, 1.0)
 
 
 Transition = namedtuple('Transition',
@@ -346,54 +352,6 @@ class ReplayMemory(object):
 
     def __len__(self):
         return len(self.memory)
-    
-
-pyboy = PyBoy("rom.gb", window="SDL2", sound_volume=0)
-env = MarioEnv(pyboy)
-# print(env.observation_space.shape)
-
-BATCH_SIZE = 128
-GAMMA = 0.99
-EPS_START = 1.0
-EPS_END = 0.1          # 保留 10% 隨機
-EPS_DECAY = 500000      # 增加衰減步數，讓探索持續更長
-TAU = 0.001
-LR = 1e-4
-
-state, info = env.reset()
-print("Initial observation:", state)
-
-n_observations = len(state)
-n_actions = env.action_space.n
-
-print("Observation space:", n_observations)
-print("Action space:", n_actions)
-
-class DQN(nn.Module):
-
-    def __init__(self, n_observations, n_actions):
-        super(DQN, self).__init__()
-        self.layer1 = nn.Linear(n_observations, 128)
-        self.layer2 = nn.Linear(128, 128)
-        self.layer3 = nn.Linear(128, n_actions)
-
-    # Called with either one element to determine next action, or a batch
-    # during optimization. Returns tensor([[left0exp,right0exp]...]).
-    def forward(self, x):
-        x = F.relu(self.layer1(x))
-        x = F.relu(self.layer2(x))
-        return self.layer3(x)
-    
-
-policy_net = DQN(n_observations, n_actions).to(device)
-target_net = DQN(n_observations, n_actions).to(device)
-target_net.load_state_dict(policy_net.state_dict())
-
-optimizer = optim.AdamW(policy_net.parameters(), lr=LR, amsgrad=True)
-memory = ReplayMemory(10000)
-
-
-steps_done = 0
 
 
 def select_action(state):
@@ -410,8 +368,8 @@ def select_action(state):
             return policy_net(state).max(1).indices.view(1, 1)
     else:
         return torch.tensor([[np.random.randint(n_actions)]], device=device, dtype=torch.long)
-    
-    
+
+
 def optimize_model():
     if len(memory) < BATCH_SIZE:
         return
@@ -420,6 +378,13 @@ def optimize_model():
     # detailed explanation). This converts batch-array of Transitions
     # to Transition of batch-arrays.
     batch = Transition(*zip(*transitions))
+
+    # 防禦: 正常流程不會有 state=None 的樣本 (done 後會立刻 break),
+    # 但保險起見濾掉, 避免 torch.cat 遇到 NoneType
+    valid_indices = [i for i, s in enumerate(batch.state) if s is not None]
+    batch = Transition(*[tuple(field[i] for i in valid_indices) for field in batch])
+    if len(batch.state) == 0:
+        return
 
     # Compute a mask of non-final states and concatenate the batch elements
     # (a final state would've been the one after which simulation ended)
@@ -457,48 +422,104 @@ def optimize_model():
     # In-place gradient clipping
     torch.nn.utils.clip_grad_value_(policy_net.parameters(), 100)
     optimizer.step()
-    
-    
-if torch.cuda.is_available() or torch.backends.mps.is_available():
-    num_episodes = 600
-else:
-    num_episodes = 50
 
-for i_episode in range(num_episodes):
-    episode_reward = 0
-    # Initialize the environment and get its state
+
+if __name__ == "__main__":
+    pyboy = PyBoy("rom.gb", window="SDL2", sound_volume=0)
+    env = MarioEnv(pyboy)
+    # print(env.observation_space.shape)
+
+    BATCH_SIZE = 128
+    GAMMA = 0.99
+    EPS_START = 1.0
+    EPS_END = 0.1          # 保留 10% 隨機
+    EPS_DECAY = 500000      # 增加衰減步數，讓探索持續更長
+    TAU = 0.001
+    LR = 1e-4
+
     state, info = env.reset()
-    state = torch.tensor(state, dtype=torch.float32, device=device).unsqueeze(0)
-    while pyboy.tick():
-        action = select_action(state)
-        observation, reward, terminated, truncated, _ = env.step(action.item())
-        episode_reward += reward
-        done = terminated or truncated
+    print("Initial observation:", state)
 
-        if done:
-            next_state = None
-        else:
-            next_state = torch.tensor(observation, dtype=torch.float32, device=device).unsqueeze(0)
+    n_observations = len(FEATURES)   # 由對照表決定, 而不是 len(state)
+    n_actions = env.action_space.n  # type: ignore[attr-defined]
 
-        reward = torch.tensor([reward], device=device)
+    print("Observation space:", n_observations)
+    print("Action space:", n_actions)
 
-        # Store the transition in memory
-        memory.push(state, action, next_state, reward)
+    class DQN(nn.Module):
 
-        # Move to the next state
-        state = next_state
+        def __init__(self, n_observations, n_actions):
+            super(DQN, self).__init__()
+            self.layer1 = nn.Linear(n_observations, 128)
+            self.layer2 = nn.Linear(128, 128)
+            self.layer3 = nn.Linear(128, n_actions)
 
-        # Perform one step of the optimization (on the policy network)
-        optimize_model()
+        # Called with either one element to determine next action, or a batch
+        # during optimization. Returns tensor([[left0exp,right0exp]...]).
+        def forward(self, x):
+            x = F.relu(self.layer1(x))
+            x = F.relu(self.layer2(x))
+            return self.layer3(x)
 
-        # Soft update of the target network's weights
-        # θ′ ← τ θ + (1 −τ )θ′
-        target_net_state_dict = target_net.state_dict()
-        policy_net_state_dict = policy_net.state_dict()
-        for key in policy_net_state_dict:
-            target_net_state_dict[key] = policy_net_state_dict[key]*TAU + target_net_state_dict[key]*(1-TAU)
-        target_net.load_state_dict(target_net_state_dict)
+    policy_net = DQN(n_observations, n_actions).to(device)
+    target_net = DQN(n_observations, n_actions).to(device)
+    target_net.load_state_dict(policy_net.state_dict())
 
-        if done:
-            print(f"Episode {i_episode + 1}: Total reward {episode_reward}")
+    optimizer = optim.AdamW(policy_net.parameters(), lr=LR, amsgrad=True)
+    memory = ReplayMemory(10000)
+
+    steps_done = 0
+
+    # ============ 訓練迴圈 ============
+    if torch.cuda.is_available() or torch.backends.mps.is_available():
+        num_episodes = 600
+    else:
+        num_episodes = 50
+
+    for i_episode in range(num_episodes):
+        episode_reward = 0
+        # Initialize the environment and get its state
+        state, info = env.reset()
+        state = torch.tensor(env.normalize(state), dtype=torch.float32, device=device).unsqueeze(0)
+        done = False   # 初始化 (while 可能一次都不執行)
+        while pyboy.tick():
+            action = select_action(state)
+            observation, reward, terminated, truncated, _ = env.step(action.item())
+            episode_reward += reward
+            done = terminated or truncated
+
+            if done:
+                next_state = None
+            else:
+                next_state = torch.tensor(env.normalize(observation), dtype=torch.float32, device=device).unsqueeze(0)
+
+            reward = torch.tensor([reward], device=device)
+
+            # Store the transition in memory
+            memory.push(state, action, next_state, reward)
+
+            # Move to the next state
+            state = next_state
+
+            # Perform one step of the optimization (on the policy network)
+            optimize_model()
+
+            # Soft update of the target network's weights
+            # θ′ ← τ θ + (1 −τ )θ′
+            target_net_state_dict = target_net.state_dict()
+            policy_net_state_dict = policy_net.state_dict()
+            for key in policy_net_state_dict:
+                target_net_state_dict[key] = policy_net_state_dict[key]*TAU + target_net_state_dict[key]*(1-TAU)
+            target_net.load_state_dict(target_net_state_dict)
+
+            if done:
+                # 關鍵: 結束後立刻跳出, 不讓 next_state=None 進到下一輪
+                break
+
+        print(f"Episode {i_episode + 1}: Total reward {episode_reward}")
+
+        if not done:
+            # while 迴圈因 pyboy 被停止而結束 (訓練中關閉視窗 / 過關時 env 呼叫 pyboy.stop())
+            # 之後 pyboy.tick() 永遠回傳 False, 繼續跑只會印出無意義的 0 分
+            print("PyBoy 已被停止(視窗被關閉或過關), 提前結束訓練")
             break
