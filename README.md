@@ -48,7 +48,7 @@ python main.py
 - **單幀形狀**：`(16, 20)，dtype=uint8`，數值範圍 `0 ~ 4`
 - **疊幀後形狀**：`4 幀 × 4 語意圖層 = (16, 16, 20)）`（輸入神經網路前再進行前處理／編碼）
 
-#### 網格數值對照表 (`mapping_minimal`)
+### 網格數值對照表 (`mapping_minimal`)
 來源根據GameWrapperSuperMarioLand API
 
 | 數值 | 類別 | 包含物件 |
@@ -78,6 +78,7 @@ python main.py
 說明：Frame Skip = 4（每次決策按住該按鍵組合推進 4 幀）
 
 ### 獎勵系統 (Reward System)
+
 說明：獎勵由環境內部讀取 PyBoy game_wrapper 狀態（level_progress、lives_left、world）計算，與給 CNN 看的 game_area 分離。
 
 | 條件                                     | 獎勵         |
@@ -92,7 +93,8 @@ python main.py
 - **terminated**: 死亡（失去 1 條命即結束本局）或成功通關。過一關就給 +15.0 並 terminated = True（先確保能穩定通 1-1）。
 - **truncated**: 卡關（連續 150 步未突破最遠進度）或關卡時間歸零。
 
-## DQN架構
+### DQN架構
+
 One-Hot + CNN 架構
 
 - **輸入**: (batch, 4, 16, 20) → One-Hot（去 0）→ (batch, 16, 16, 20)
@@ -103,7 +105,7 @@ One-Hot + CNN 架構
 - **FC1**: 1280 → 256 + ReLU
 - **FC2**: （輸出）：256 → 8
 
-## 訓練參數
+### 訓練參數
 
 - **BATCH_SIZE**: 64
 - **GAMMA**: 0.99
