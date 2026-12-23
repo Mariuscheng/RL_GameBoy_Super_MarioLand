@@ -15,8 +15,30 @@ from collections import namedtuple, deque
 import random
 import math
 from enum import Enum
+import logging
 
+def setup_logger(log_file="train.log"):
+    logger = logging.getLogger("mario_rl")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False  # 隔離其他套件（如 PyBoy）的 log，不讓 train.log 被洗版
 
+    if not logger.handlers:   # 防止重複加入 handler 導致同一行印兩次
+        formatter = logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S")
+
+        # 輸出到 train.log（mode="w" 每次重跑覆蓋舊檔；想接著往下寫就改 "a"）
+        file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
+        file_handler.setFormatter(formatter)
+
+        # 同時輸出到終端機讓你即時看進度
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+
+        logger.addHandler(file_handler)
+        logger.addHandler(stream_handler)
+
+    return logger
+
+logger = setup_logger("train.log")
 
 ACTION_MAP = [
     (),                  # 0: NOOP
@@ -56,6 +78,17 @@ class MarioEnv(gym.Env):
 
     def step(self, action):
         assert self.action_space.contains(action), f"Invalid action: {action}"
+
+         # 1. 套用按鍵並推進 frame_skip 幀
+        target = set(ACTION_MAP[action])
+        remain_frames = self.frame_skip
+
+        # 如果已經落地且上一幀還按著 A，先放開 1 幀再重按，避免遊戲無視長按 A
+        if "a" in target and "a" in self.pressed_buttons and self.pyboy.memory[0xC20A] == 1:
+            self.pyboy.button_release("a")
+            self.pressed_buttons.discard("a")
+            self.pyboy.tick(1, render=self.debug, sound=self.debug)
+            remain_frames - 1
 
         # 1. 套用按鍵並推進 frame_skip 幀（非 debug 時關閉畫面與聲音加速）
         self._apply_action(action)
@@ -111,6 +144,10 @@ class MarioEnv(gym.Env):
         self._release_all_buttons()
         self.pyboy.game_wrapper.reset_game()
 
+        # 開局隨機待機 0~8 幀，讓怪物每次出場節奏略微不同，強迫 CNN 看畫面反應而不是死背！
+        for _ in range(random.randint(0, 8)):
+            self.pyboy.tick(1, render=False, sound=False)
+
         gw = self.pyboy.game_wrapper
         self.max_progress = gw.level_progress
         self.prev_lives = gw.lives_left
@@ -119,9 +156,6 @@ class MarioEnv(gym.Env):
         self.stuck_steps = 0
 
         return self._get_obs(), {}
-
-    def render(self, mode='human'):
-        pass
 
     def _get_obs(self):
         return self.pyboy.game_wrapper.game_area().astype(np.uint8)
@@ -159,8 +193,11 @@ FRAME_STACK = 4
 FRAME_SKIP = 4
 MAX_STUCK_STEPS = 150
 
-def select_action(state, policy_net, steps_done, n_actions, device):
-    eps = EPS_END + (EPS_START - EPS_END) * math.exp(-steps_done / EPS_DECAY)
+
+
+def select_action(state, policy_net, steps_done, n_actions, device,
+                  eps_start=EPS_START, eps_end=EPS_END, eps_decay=EPS_DECAY):
+    eps = eps_end + (eps_start - eps_end) * math.exp(-steps_done / eps_decay)
     if random.random() < eps:
         return random.randrange(n_actions), eps
     with torch.no_grad():  # 只是推論選動作，關掉梯度節省記憶體與時間
@@ -171,7 +208,7 @@ def select_action(state, policy_net, steps_done, n_actions, device):
 class DQN(nn.Module):
     def __init__(self, n_actions, frame_stack=4):
         super().__init__()
-        in_channels = frame_stack * 4  # 4 幀 × 4 個語意圖層 = 16
+        in_channels = frame_stack * 4
 
         self.conv = nn.Sequential(
             nn.Conv2d(in_channels, 32, kernel_size=3, stride=1, padding=1),
@@ -180,22 +217,30 @@ class DQN(nn.Module):
             nn.ReLU(),
             nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
             nn.ReLU(),
+            nn.Flatten(),
         )
 
-        self.fc = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(64 * 4 * 5, 256),  # 16×20 經兩次 stride=2 -> 4×5
+        # Dueling 雙支線：把「局面分數 V」跟「動作優劣 A」分開學！
+        self.value_stream = nn.Sequential(
+            nn.Linear(64 * 4 * 5, 256),
+            nn.ReLU(),
+            nn.Linear(256, 1),
+        )
+        self.advantage_stream = nn.Sequential(
+            nn.Linear(64 * 4 * 5, 256),
             nn.ReLU(),
             nn.Linear(256, n_actions),
         )
 
     def forward(self, x):
-        # x 形狀: (batch, frame_stack, 16, 20)，數值 0~4
-        x = F.one_hot(x.long(), num_classes=5)[..., 1:].float()  # 去掉 0(空白) -> (B, 4, 16, 20, 4)
-        x = x.permute(0, 1, 4, 2, 3)                             # -> (B, 4, 4, 16, 20)
-        x = x.reshape(x.size(0), -1, 16, 20)                     # -> (B, 16, 16, 20)
-        x = self.conv(x)
-        return self.fc(x)
+        x = F.one_hot(x.long(), num_classes=5)[..., 1:].float()
+        x = x.permute(0, 1, 4, 2, 3)
+        x = x.reshape(x.size(0), -1, 16, 20)
+        feat = self.conv(x)
+
+        value = self.value_stream(feat)              # (B, 1)
+        advantage = self.advantage_stream(feat)      # (B, n_actions)
+        return value + advantage - advantage.mean(dim=1, keepdim=True)
 
 
 class ReplayBuffer:
@@ -252,9 +297,14 @@ def optimize_model(policy_net, target_net, buffer, optimizer, device):
 
     return loss.item()
 
-def train(num_episodes=500, save_path="mario_dqn.pth"):
+def train(num_episodes=500, save_path="mario_dqn.pth",resume_path=None,
+    lr=LR,
+    eps_start=EPS_START,
+    eps_end=EPS_END,
+    eps_decay=EPS_DECAY,):
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print("Training on:", device)
+    logger.info(f"Training on: {device}")
 
     pyboy = PyBoy("Super_Mario_Land.gb", window="null")
     env = MarioEnv(pyboy, frame_skip=FRAME_SKIP, max_stuck_steps=MAX_STUCK_STEPS, debug=False)
@@ -265,12 +315,16 @@ def train(num_episodes=500, save_path="mario_dqn.pth"):
     n_actions = env.action_space.n
     policy_net = DQN(n_actions, frame_stack=FRAME_STACK).to(device)
     target_net = DQN(n_actions, frame_stack=FRAME_STACK).to(device)
-    target_net.load_state_dict(policy_net.state_dict())  # 一開始兩個網路權重完全相同
+    if resume_path is not None:
+        policy_net.load_state_dict(torch.load(resume_path, map_location=device, weights_only=True))
+        logger.info(f"Resumed model from {resume_path}")
+    target_net.load_state_dict(policy_net.state_dict())
     target_net.eval()
 
-    optimizer = optim.Adam(policy_net.parameters(), lr=LR)
+    optimizer = optim.Adam(policy_net.parameters(), lr=lr)
     buffer = ReplayBuffer(MEMORY_SIZE)
 
+    best_avg = 0
     steps_done = 0
     best_progress = 0
 
@@ -281,7 +335,8 @@ def train(num_episodes=500, save_path="mario_dqn.pth"):
         ep_steps = 0
 
         while True:
-            action, eps = select_action(obs, policy_net, steps_done, n_actions, device)
+            action, eps = select_action(
+            obs, policy_net, steps_done, n_actions, device, eps_start, eps_end, eps_decay)
             next_obs, reward, terminated, truncated, _ = env.step(action)
             buffer.push(obs, action, reward, next_obs, terminated)
 
@@ -308,17 +363,21 @@ def train(num_episodes=500, save_path="mario_dqn.pth"):
             best_progress = max_prog
             torch.save(policy_net.state_dict(), save_path)
 
+        if len(recent_progs) == 20 and avg_prog > best_avg:
+            best_avg = avg_prog
+            torch.save(policy_net.state_dict(), "mario_dqn_ft_best_avg.pth")
+
         if ep % 10 == 0 or ep == 1:
-            print(
+            logger.info(
                 f"Ep {ep:4d} | Steps: {steps_done:7d} | EpSteps: {ep_steps:3d} | "
-                f"MaxProg: {max_prog:4d} | AvgProg: {sum(recent_progs)/len(recent_progs):6.1f} | (Best: {best_progress:4d}) | "
+                f"MaxProg: {max_prog:4d} | AvgProg: {avg_prog:6.1f} | (Best: {best_progress:4d}) | "
                 f"Reward: {ep_reward:6.2f} | Eps: {eps:.3f} | Loss: {avg_loss:.4f}"
             )
 
     torch.save(policy_net.state_dict(), "mario_dqn_last.pth")
     env.close()
 
-def play(model_path="mario_dqn_last.pth", episodes=3):
+def play(model_path="mario_dqn_best_avg.pth", episodes=20):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pyboy = PyBoy("Super_Mario_Land.gb", window="SDL2")
     env = MarioEnv(pyboy, frame_skip=FRAME_SKIP, max_stuck_steps=MAX_STUCK_STEPS, debug=True)
@@ -343,11 +402,19 @@ def play(model_path="mario_dqn_last.pth", episodes=3):
             obs, reward, terminated, truncated, _ = env.step(action)
             ep_reward += reward
             if terminated or truncated:
-                print(f"Play Ep {ep} | MaxProg: {env.unwrapped.max_progress} | Reward: {ep_reward:.2f}")
+                logger.info(f"Play Ep {ep} | MaxProg: {env.unwrapped.max_progress} | Reward: {ep_reward:.2f}")
                 break
 
     env.close()
 
 if __name__ == "__main__":
-    train(num_episodes=2000)
-    play()
+    train(
+        num_episodes=1000,
+        save_path="mario_dqn_ft.pth",
+        resume_path="mario_dqn_best_avg.pth",
+        lr=3e-5,
+        eps_start=0.10,
+        eps_end=0.02,
+        eps_decay=50_000,
+    )
+    play("mario_dqn_ft_best_avg.pth", episodes=5)
