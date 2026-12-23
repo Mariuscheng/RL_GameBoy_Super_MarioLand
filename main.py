@@ -16,6 +16,7 @@ import random
 import math
 from enum import Enum
 import logging
+import io
 
 def setup_logger(log_file="train.log"):
     logger = logging.getLogger("mario_rl")
@@ -173,7 +174,32 @@ class MarioEnv(gym.Env):
         # 按下「這次要按、上次沒按」的鍵
         for btn in target - self.pressed_buttons:
             self.pyboy.button_press(btn)
-        self.pressed_buttons = target    
+        self.pressed_buttons = target
+
+    def save_snapshot(self):
+        buf = io.BytesIO()
+        self.pyboy.save_state(buf)
+        return (
+            buf,
+            self.max_progress,
+            self.prev_lives,
+            self.prev_score,
+            self.start_world,
+            self.stuck_steps,
+            set(self.pressed_buttons),
+        )
+
+    def load_snapshot(self, snap):
+        buf, max_prog, prev_lives, prev_score, start_world, stuck, pressed = snap
+        buf.seek(0)  # 關鍵：每次讀檔前把游標歸零，同一份快照才能重複讀 8 次！
+        self.pyboy.load_state(buf)
+        self.pyboy.game_wrapper.post_tick()  # 關鍵：刷新 PyBoy 的地圖與分數快取
+        self.max_progress = max_prog
+        self.prev_lives = prev_lives
+        self.prev_score = prev_score
+        self.start_world = start_world
+        self.stuck_steps = stuck
+        self.pressed_buttons = set(pressed)    
 
     def close(self):
         self.pyboy.stop()
@@ -377,6 +403,62 @@ def train(num_episodes=500, save_path="mario_dqn.pth",resume_path=None,
     torch.save(policy_net.state_dict(), "mario_dqn_last.pth")
     env.close()
 
+def select_action_lookahead(env, obs, policy_net, device, depth=4):
+    base_env = env.unwrapped
+
+    # 1. 先取得 CNN 的直覺動作排名（由高到低）
+    with torch.no_grad():
+        state_t = torch.from_numpy(np.array(obs)).unsqueeze(0).to(device)
+        q_vals = policy_net(state_t)[0]
+        ranked_actions = torch.argsort(q_vals, descending=True).tolist()
+
+    # 2. 拍快照，切到無頭全速思考模式
+    snap = base_env.save_snapshot()
+    orig_debug = base_env.debug
+    base_env.debug = False
+    base_env.pyboy.set_emulation_speed(0)
+
+    def simulate(first_action):
+        """模擬做完 first_action 後跟著 CNN 跑 depth 步，回傳 (是否安全, 累積獎勵)"""
+        base_env.load_snapshot(snap)
+        sim_frames = deque(obs, maxlen=FRAME_STACK)
+        total_r = 0.0
+        for step_i in range(depth):
+            if step_i == 0:
+                a = first_action
+            else:
+                with torch.no_grad():
+                    s_t = torch.from_numpy(np.array(sim_frames)).unsqueeze(0).to(device)
+                    a = policy_net(s_t).argmax(dim=1).item()
+            frame, r, term, trunc, _ = base_env.step(a)
+            sim_frames.append(frame)
+            total_r += r
+            if term:
+                return (r > 0), total_r  # 過關(r>0)算安全，死亡(r<0)算危險！
+            if trunc:
+                return False, total_r
+        return True, total_r
+
+    # 3. 先試 CNN 最想做的第 1 名：安全就直接出招！（快 8 倍、不會發呆）
+    chosen_action = ranked_actions[0]
+    safe, _ = simulate(chosen_action)
+
+    # 4. 只有偵測到快死時，才展開其他動作尋找生路！
+    if not safe:
+        best_r = -float("inf")
+        for candidate in ranked_actions[1:]:
+            c_safe, c_r = simulate(candidate)
+            if c_safe and c_r > best_r:
+                best_r = c_r
+                chosen_action = candidate
+
+    # 5. 還原快照與正常畫面速度
+    base_env.load_snapshot(snap)
+    base_env.debug = orig_debug
+    base_env.pyboy.set_emulation_speed(1 if orig_debug else 0)
+
+    return chosen_action
+
 def play(model_path="mario_dqn_best_avg.pth", episodes=20):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pyboy = PyBoy("Super_Mario_Land.gb", window="SDL2")
@@ -391,13 +473,14 @@ def play(model_path="mario_dqn_best_avg.pth", episodes=20):
         obs, _ = env.reset()
         ep_reward = 0.0
         while True:
+            action = select_action_lookahead(env, obs, policy_net, device, depth=5)
             # 幾乎完全照 CNN 決策（留 2% 隨機避免卡在同一個動作死循環）
-            if random.random() < 0.02:
-                action = env.action_space.sample()
-            else:
-                with torch.no_grad():
-                    state_t = torch.from_numpy(np.array(obs)).unsqueeze(0).to(device)
-                    action = policy_net(state_t).argmax(dim=1).item()
+            #if random.random() < 0.02:
+            #    action = env.action_space.sample()
+            #else:
+            #    with torch.no_grad():
+            #        state_t = torch.from_numpy(np.array(obs)).unsqueeze(0).to(device)
+            #        action = policy_net(state_t).argmax(dim=1).item()
 
             obs, reward, terminated, truncated, _ = env.step(action)
             ep_reward += reward
@@ -408,13 +491,13 @@ def play(model_path="mario_dqn_best_avg.pth", episodes=20):
     env.close()
 
 if __name__ == "__main__":
-    train(
-        num_episodes=1000,
-        save_path="mario_dqn_ft.pth",
-        resume_path="mario_dqn_best_avg.pth",
-        lr=3e-5,
-        eps_start=0.10,
-        eps_end=0.02,
-        eps_decay=50_000,
-    )
+    #train(
+    #    num_episodes=1000,
+    #    save_path="mario_dqn_ft.pth",
+    #    resume_path="mario_dqn_best_avg.pth",
+    #    lr=3e-5,
+    #    eps_start=0.10,
+    #    eps_end=0.02,
+    #    eps_decay=50_000,
+    #)
     play("mario_dqn_ft_best_avg.pth", episodes=5)
