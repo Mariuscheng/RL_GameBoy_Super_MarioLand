@@ -12,20 +12,22 @@
 
 ## 依賴項
 
-- Python 3.8+
-- PyTorch
-- Gymnasium
-- PyBoy
-- NumPy
+- Python 3.15
+- PyTorch 2.16.0(cuda 13.2)
+- Gymnasium 1.4.0
+- PyBoy 2.9.1
+- NumPy 2.5.5
+- pillow
 
 ## 安裝
 
 1. 安裝Python依賴項：
 
    ```bash
-   pip install torch gymnasium pyboy numpy
+   pip install gymnasium pyboy numpy pillow
+   pip3 install torch --index-url https://download.pytorch.org/whl/cu132
    ```
-2. 確保有Super Mario Land ROM文件 (`rom.gb`) 在項目根目錄。
+2. 確保有Super Mario Land ROM文件 (`Super_Mario_Land.gb`) 在項目根目錄。
 
 ## 使用方法
 
@@ -41,81 +43,81 @@ python main.py
 
 ### 觀察空間 (Observation Space)
 
-觀察空間是一個形狀為 (17,) 的numpy array，dtype=float32，包含遊戲狀態、Mario狀態和敵人狀態。
+使用 PyBoy 的 `game_area()` 並套用內建的 `mapping_minimal`，將遊戲畫面（不含頂部計分列）簡化為 `16 × 20` 的語意網格，再透過 Gymnasium 的 `FrameStackObservation` 堆疊連續 4 幀，以捕捉移動方向與速度。
 
-| 索引 | 觀察項目           | 描述                  | 來源                | 最小值 | 最大值 |
-| ---- | ------------------ | --------------------- | ------------------- | ------ | ------ |
-| 0    | lives_left         | Mario剩餘生命數       | PyBoy MarioLand API | 0      | 99     |
-| 1    | coins              | 收集的金幣數          | PyBoy MarioLand API | 0      | 99     |
-| 2    | level_progress     | 關卡進度（全局X位置） | PyBoy MarioLand API | 0      | 2601   |
-| 3    | score              | 遊戲分數              | PyBoy MarioLand API | 0      | 999999 |
-| 4    | time_left          | 剩餘時間（秒）        | PyBoy MarioLand API | 0      | 400    |
-| 5    | world              | 當前世界              | PyBoy MarioLand API | 0      | 4      |
-| 6    | stage              | 當前關卡              | PyBoy MarioLand API | 0      | 3      |
-| 7    | mario_x            | Mario X位置           | RAM 0xC202          | 0      | 81     |
-| 8    | mario_y            | Mario Y位置           | RAM 0xC201          | 0      | 134    |
-| 9    | power_status       | 力量狀態              | RAM 0xFF99          | 0      | 4      |
-| 10   | enemy_status       | 敵人狀態              | RAM 0xD100          | 0      | 255    |
-| 11   | player_status      | 玩家狀態              | RAM 0xD100          | 0      | 2      |
-| 12   | superball_status   | 超級球狀態            | RAM 0xFF99          | 0      | 2      |
-| 13   | is_died            | 死亡標誌              | RAM 0xFFA6          | 0      | 1      |
-| 14   | stage_over         | 關卡結束標誌          | level_progress      | 0      | 1      |
-| 15   | ground_flag        | 地面標誌              | RAM 0xC20A          | 0      | 1      |
-| 16   | power_status_timer | 力量狀態計時器        | RAM 0xFFA6          | 0      | 2      |
+- **單幀形狀**：`(16, 20)，dtype=uint8`，數值範圍 `0 ~ 4`
+- **疊幀後形狀**：`4 幀 × 4 語意圖層 = (16, 16, 20)）`（輸入神經網路前再進行前處理／編碼）
+
+#### 網格數值對照表 (`mapping_minimal`)
+來源根據GameWrapperSuperMarioLand API
+
+| 數值 | 類別 | 包含物件 |
+| ---- | ---- | -------- |
+| 0 | 空氣 / 背景 | 空白區域、純背景裝飾 |
+| 1 | 玩家 | Mario（含飛機／潛水艇形態） |
+| 2 | 獎勵道具 | 金幣、香菇、愛心、星星、過關拉桿 |
+| 3 | 實體方塊 | 地板、磚塊、問號磚、水管、移動平台 |
+| 4 | 敵人與危險物 | 敵人、子彈、刺、爆炸等 |
 
 ### 動作空間 (Action Space)
 
-動作空間是離散的，有13個可能動作：
+動作空間是離散的，有8個可能動作：
 
 | 動作值 | 動作名稱    | 描述              |
 | ------ | ----------- | ----------------- |
 | 0      | NOOP        | 無操作            |
-| 1      | LEFT        | 向左移動          |
-| 2      | RIGHT       | 向右移動          |
-| 3      | UP          | 向上移動          |
-| 4      | JUMP        | 跳躍 (A鍵)        |
-| 5      | FIRE        | 發射 (B鍵)        |
-| 6      | LEFT_PRESS  | 按左鍵            |
-| 7      | RIGHT_PRESS | 按右鍵            |
-| 8      | JUMP_PRESS  | 按跳躍鍵          |
-| 9      | LEFT_RUN    | 跑步向左 (B + 左) |
-| 10     | RIGHT_RUN   | 跑步向右 (B + 右) |
-| 11     | LEFT_JUMP   | 跳躍向左 (A + 左) |
-| 12     | RIGHT_JUMP  | 跳躍向右 (A + 右) |
+| 1      | RIGHT       | 向右移動          |
+| 2      | LEFT        | 向左移動         |
+| 3      | JUMP        | 跳 (A鍵)        |
+| 4      | FIRE      | 發射 (B鍵)            |
+| 5      | RIGHT_RUN | 跑步向右 (右 + B)            |
+| 6      | RIGHT_JUMP  | 跳躍向右 (右 + A)」          |
+| 7     | RIGHT_RUN_JUMP   | 跑步向右 (右 + A + B) |
+
+
+說明：Frame Skip = 4（每次決策按住該按鍵組合推進 4 幀）
 
 ### 獎勵系統 (Reward System)
+說明：獎勵由環境內部讀取 PyBoy game_wrapper 狀態（level_progress、lives_left、world）計算，與給 CNN 看的 game_area 分離。
 
 | 條件                                     | 獎勵         |
 | ---------------------------------------- | ------------ |
-| 遊戲結束 (pyboy.memory[0xC0A4] == 0x39)  | -100         |
-| 死亡/重生 (pyboy.memory[0xFFA6] == 0x90) | -100         |
-| 關卡進度增加                             | +進度差值    |
-| 收集金幣                                 | +金幣數 * 10 |
-| 獲得力量 (從小變大)                      | +100         |
-| 每步時間懲罰                             | -0.1         |
+| 突破最遠進度 (level_progress > max_progress) | +(level_progress - max_progress) * 0.1         |
+| 通關（world 或 stage 改變，即 world tuple 變化） | +15.0 |
+| 死亡 (lives_left 減少) | -15.0 |
+| 每步時間懲罰                             | -0.01         |
 
 ### 終止條件 (Termination Conditions)
 
-- **terminated**: 生命值為0或時間為0時重置遊戲
-- **truncated**: 進度達到2601（通關）時停止遊戲
+- **terminated**: 死亡（失去 1 條命即結束本局）或成功通關。過一關就給 +15.0 並 terminated = True（先確保能穩定通 1-1）。
+- **truncated**: 卡關（連續 150 步未突破最遠進度）或關卡時間歸零。
 
 ## DQN架構
+One-Hot + CNN 架構
 
-- **輸入**: (batch, 17)
-- **FC1**: 128個神經元
-- **FC2**: 128個神經元
-- **FC3**: 13個輸出 (動作數)
+- **輸入**: (batch, 4, 16, 20) → One-Hot（去 0）→ (batch, 16, 16, 20)
+- **Conv1**: 16 → 32，3×3, stride=1, padding=1 + ReLU（輸出 32×16×20）
+- **Conv2**: 32 → 64，3×3, stride=2, padding=1 + ReLU（輸出 64×8×10）
+- **Conv3**: 64 → 64，3×3, stride=2, padding=1 + ReLU（輸出 64×4×5）
+- **Flatten**: 1280
+- **FC1**: 1280 → 256 + ReLU
+- **FC2**: （輸出）：256 → 8
 
 ## 訓練參數
 
 - **BATCH_SIZE**: 64
 - **GAMMA**: 0.99
 - **EPS_START**: 1.0
-- **EPS_END**: 0.1
+- **EPS_END**: 0.05
 - **EPS_DECAY**: 500000
-- **TAU**: 0.001
+- **TAU**: 0.005
 - **LR**: 1e-4
 - **MEMORY_SIZE**: 100000
+- **FRAME_STACK**: 4
+- **FRAME_SKIP**: 4
+- **MAX_STUCK_STEPS**: 150
+- **LEARN_START**: 5_000
+- **TRAIN_FREQ**: 4
 
 ## 參考資料
 
